@@ -1,714 +1,711 @@
 #!/usr/bin/env python3
-import os
-import math
+"""CARLA & MPCC compatible Global Persistent Deep-Learning Path Planner."""
+
 from collections import deque
+from dataclasses import fields
+import json
+import math
+import os
+import time
 
 import numpy as np
-import torch
-import matplotlib.pyplot as plt
-
 import rclpy
+from rclpy.duration import Duration
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-
-from visualization_msgs.msg import MarkerArray
-from nav_msgs.msg import Path, Odometry
-from geometry_msgs.msg import Pose, PoseStamped
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+import torch
 
 from ament_index_python.packages import get_package_share_directory
+from asurt_msgs.msg import LandmarkArray
+from geometry_msgs.msg import Point, PoseStamped
+from nav_msgs.msg import Odometry, Path
+from std_msgs.msg import Float32, String
+from tf2_ros import Buffer, TransformException, TransformListener
+from visualization_msgs.msg import Marker, MarkerArray
+
 from planning_deep_learning import model
-from tf_helper.StatusPublisher import StatusPublisher
+from planning_deep_learning.core import (
+    Limits,
+    check_prediction,
+    prepare_cones,
+    raw_prediction_points,
+)
+from planning_deep_learning.path_manager import (
+    PathManagerConfig,
+    PersistentPathManager,
+    compute_pose_confidence,
+)
+
+try:
+    from tf_helper.StatusPublisher import StatusPublisher
+except ImportError:  # pragma: no cover - optional in isolated test domains
+    StatusPublisher = None
+
+
+def stamp_ns(stamp) -> int:
+    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+
+
+def wrap_angle(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def transform_point(position, transform):
+    """Apply timestamped 3-D TF and project landmark onto base_link XY."""
+    t = transform.transform.translation
+    q = transform.transform.rotation
+    x, y, z = float(position.x), float(position.y), float(position.z)
+    qx, qy, qz, qw = float(q.x), float(q.y), float(q.z), float(q.w)
+    norm = qx * qx + qy * qy + qz * qz + qw * qw
+    if not 0.98 <= norm <= 1.02:
+        raise ValueError("invalid_transform_rotation")
+    cx, cy, cz = qy * z - qz * y, qz * x - qx * z, qx * y - qy * x
+    ccx, ccy = qy * cz - qz * cy, qz * cx - qx * cz
+    return x + 2.0 * (qw * cx + ccx) + t.x, y + 2.0 * (qw * cy + ccy) + t.y
+
+
+def default_model_path() -> str:
+    try:
+        share_dir = get_package_share_directory("planning_deep_learning")
+    except Exception:
+        share_dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(share_dir, "Completed_Models", "best_model.pt")
 
 
 class GlobalPlanningDlNode(Node):
+    """Transforms local LSTM waypoints into a smoothed global persistent path."""
 
-    def __init__(self, modelPath: str):
+    def __init__(self, model_path_override: str = ""):
         super().__init__("global_planning_dl")
 
-        self.status = StatusPublisher("/status/planning_node", self)
-        self.status.starting()
-        self.status_timer = self.create_timer(0.1, self.status.running)
-        self.status.ready()
+        self.status = StatusPublisher("/status/planning_node", self) if StatusPublisher else None
+        if self.status is not None:
+            self.status.starting()
 
-        self.car_x = 0.0
-        self.car_y = 0.0
-        self.car_yaw = 0.0
+        # ---------------------------------------------------------
+        # PARAMETERS
+        # ---------------------------------------------------------
+        defaults = (
+            ("model_path", model_path_override or default_model_path()),
+            ("input_source", "perception"),  # perception | map | auto
+            ("perception_topic", "/perception_landmarks"),
+            ("global_cones_topic", "/map/global_cones"),
+            ("odometry_topic", "/odom"),
+            ("global_path_topic", "/planning/path"),
+            ("local_path_topic", "/planning/deep_learning/local_path"),
+            ("raw_path_topic", "/planning/deep_learning/raw_path"),
+            ("markers_topic", "/planning/deep_learning/global_markers"),
+            ("status_topic", "/planning/deep_learning/global_status"),
+            ("publish_shared_path", True),
+            ("publish_local_path", True),
+            ("publish_raw_path", True),
+            ("publish_markers", True),
+            ("stateful_lstm", False),
+            ("state_reset_gap_s", 0.5),
+            ("use_corridor_gate", True),
+            ("max_age_s", 0.7),
+            ("max_pose_time_difference_s", 0.15),
+            ("teleport_distance_m", 8.0),
+            ("planning_period_s", 0.1),
+            ("enable_plot", False),
+        )
+        for name, value in defaults:
+            self.declare_parameter(name, value)
+        for field in fields(Limits):
+            self.declare_parameter(field.name, getattr(Limits(), field.name))
+        for field in fields(PathManagerConfig):
+            self.declare_parameter(field.name, getattr(PathManagerConfig(), field.name))
 
-        # Store recent odometry messages to match perception timestamps.
-        self.odom_history = deque(maxlen=50)
+        p = lambda key: self.get_parameter(key).value
 
-        # Maximum allowed time difference between perception and odometry.
-        self.max_pose_time_difference = 0.1
+        self.limits = Limits(**{f.name: p(f.name) for f in fields(Limits)})
+        self.path_cfg = PathManagerConfig(**{f.name: p(f.name) for f in fields(PathManagerConfig)})
+        self.source = str(p("input_source"))
+        if self.source not in ("perception", "map", "auto"):
+            raise ValueError("input_source must be perception, map, or auto")
 
-        # Maximum distance for considering two waypoints a match.
-        self.waypoint_match_distance = 0.5
+        self.max_age_ns = int(max(0.1, float(p("max_age_s"))) * 1e9)
+        self.max_pose_diff_ns = int(max(0.02, float(p("max_pose_time_difference_s"))) * 1e9)
+        self.state_reset_gap_ns = int(max(0.05, float(p("state_reset_gap_s"))) * 1e9)
+        self.teleport_distance_m = max(1.0, float(p("teleport_distance_m")))
+        self.stateful_lstm = bool(p("stateful_lstm"))
+        self.use_corridor_gate = bool(p("use_corridor_gate"))
+        self.publish_shared_path = bool(p("publish_shared_path"))
+        self.publish_local_path = bool(p("publish_local_path"))
+        self.publish_raw_path = bool(p("publish_raw_path"))
+        self.publish_markers = bool(p("publish_markers"))
+        self.enable_plot = bool(p("enable_plot"))
 
-        # Influence of the new prediction during averaging.
-        self.alpha = 0.3
+        # ---------------------------------------------------------
+        # MODEL
+        # ---------------------------------------------------------
+        model_path = str(p("model_path")) or default_model_path()
+        self.model = None
+        self.is_colorless = "colorless" in model_path.lower()
+        self.device = torch.device("cpu")
+        self.model_error = None
 
-        # Keep only the first 8 predicted waypoints.
-        self.trimmed_value = 8
-
-        # Points behind the car. These will never be modified again.
-        self.frozen_path = []
-
-        # Points ahead of the car. These can be updated by new predictions.
-        self.active_path = []
-
-        self.get_logger().info("--- Initializing Tracking Mode ---")
-
+        self.get_logger().info("--- Initializing Global Deep Learning Planner ---")
         try:
-            self.model = model.createModel(modelPath)
-            self.is_colorless = "colorless" in modelPath.lower()
-
+            self.model = model.createModel(model_path)
+            self.device = next(self.model.parameters()).device
             self.get_logger().info(
-                f"Successfully loaded model from: {modelPath} "
-                f"(Colorless: {self.is_colorless})"
+                f"Model loaded: {model_path} | colorless={self.is_colorless} | "
+                f"device={self.device} | stateful_lstm={self.stateful_lstm}"
             )
-
-        except Exception as e:
-            self.get_logger().error(f"Failed to load model: {str(e)}")
+        except Exception as exc:
+            self.model_error = f"{type(exc).__name__}: {exc}"
+            if self.status is not None:
+                self.status.error(self.model_error)
+            self.get_logger().error(f"Failed to load model: {self.model_error}")
             raise
 
-        # Latest LSTM prediction in local model coordinates.
-        self.path = None
+        # ---------------------------------------------------------
+        # STATE & PERSISTENT PATH MANAGER
+        # ---------------------------------------------------------
+        self.odom_history = deque(maxlen=300)
+        self.last_odom_stamp_ns = 0
+        self.last_odom_pos = None
+        self.snapshots = {}
+        self.last_cone_stamps = {}
+        self.last_clock_ns = 0
+        self.last_processed_cone_stamp_ns = 0
+        self.last_inference_stamp_ns = 0
+        self.last_inference_ms = None
+        self.input_error = None
+        self.reason = "waiting_for_cones"
+        self.had_global_path = False
+        self.had_local_path = False
 
-        # Tensor containing the cones passed to the model.
-        self.conesList = None
+        self.path_manager = PersistentPathManager(self.path_cfg)
+        self.tf_buffer = Buffer(cache_time=Duration(seconds=5))
+        self.tf_listener = TransformListener(self.tf_buffer, self)
 
-        self.odom_sub = self.create_subscription(
+        # ---------------------------------------------------------
+        # SUBSCRIPTIONS & PUBLISHERS
+        # ---------------------------------------------------------
+        self.create_subscription(
             Odometry,
-            "/aft_mapped_adjusted",
-            self.odom_callback,
-            10
+            str(p("odometry_topic")),
+            self._on_odom,
+            qos_profile_sensor_data,
+        )
+        if self.source in ("perception", "auto"):
+            self.create_subscription(
+                LandmarkArray,
+                str(p("perception_topic")),
+                lambda msg: self._on_cones(msg, "perception"),
+                10,
+            )
+        if self.source in ("map", "auto"):
+            self.create_subscription(
+                LandmarkArray,
+                str(p("global_cones_topic")),
+                lambda msg: self._on_cones(msg, "map"),
+                10,
+            )
+
+        self.global_path_pub = (
+            self.create_publisher(Path, str(p("global_path_topic")), 10)
+            if self.publish_shared_path
+            else None
+        )
+        self.local_path_pub = (
+            self.create_publisher(Path, str(p("local_path_topic")), 10)
+            if self.publish_local_path
+            else None
+        )
+        self.raw_path_pub = (
+            self.create_publisher(Path, str(p("raw_path_topic")), 10)
+            if self.publish_raw_path
+            else None
+        )
+        self.marker_pub = (
+            self.create_publisher(MarkerArray, str(p("markers_topic")), 10)
+            if self.publish_markers
+            else None
+        )
+        self.status_pub = self.create_publisher(String, str(p("status_topic")), 10)
+        self.latency_pub = self.create_publisher(
+            Float32, "/planning/deep_learning/global_inference_ms", 10
         )
 
-        self.subscriber1 = self.create_subscription(
-            MarkerArray,
-            "/cone_map_marker",
-            self.receiveFromPerception,
-            10
-        )
+        self._fig = None
+        self._ax = None
+        if self.enable_plot:
+            import matplotlib.pyplot as plt
+            self._plt = plt
+            self._fig, self._ax = plt.subplots()
+            plt.show(block=False)
 
-        self.publisher = self.create_publisher(
-            Path,
-            "/path",
-            10
-        )
+        if self.status is not None:
+            self.create_timer(0.1, self.status.running)
+            self.status.ready()
 
-        self.fig, self.ax = plt.subplots()
-        plt.show(block=False)
+        self.create_timer(max(0.05, float(p("planning_period_s"))), self._tick)
 
-    def odom_callback(self, msg: Odometry):
+    # =============================================================
+    # RESET & ODOMETRY
+    # =============================================================
 
-        self.car_x = msg.pose.pose.position.x
-        self.car_y = msg.pose.pose.position.y
+    def _reset(self, reason: str) -> None:
+        self.get_logger().info(f"Resetting global path state: {reason}")
+        self.snapshots.clear()
+        self.last_cone_stamps.clear()
+        self.last_processed_cone_stamp_ns = 0
+        self.last_inference_stamp_ns = 0
+        self.input_error = reason
+        self.reason = reason
+        self.path_manager.reset()
+        if self.model is not None:
+            self.model.empty_state()
+        self._clear_paths()
 
-        # Convert quaternion orientation into yaw.
+    def _on_odom(self, msg: Odometry) -> None:
+        frame = msg.header.frame_id.lstrip("/")
+        if frame and frame != "map":
+            return
+        pos_pt = msg.pose.pose.position
         q = msg.pose.pose.orientation
+        x, y = float(pos_pt.x), float(pos_pt.y)
+        qx, qy, qz, qw = float(q.x), float(q.y), float(q.z), float(q.w)
+        norm = qx * qx + qy * qy + qz * qz + qw * qw
+        if not (math.isfinite(x) and math.isfinite(y) and 0.5 <= norm <= 1.5):
+            return
 
-        siny_cosp = 2 * (q.w * q.z + q.x * q.y)
-        cosy_cosp = 1 - 2 * (q.y * q.y + q.z * q.z)
+        yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+        if not math.isfinite(yaw):
+            return
 
-        self.car_yaw = math.atan2(siny_cosp, cosy_cosp)
+        stamp = stamp_ns(msg.header.stamp) or self.get_clock().now().nanoseconds
+        if self.last_odom_stamp_ns and stamp < self.last_odom_stamp_ns - 100_000_000:
+            self.odom_history.clear()
+            self._reset("odometry_rewind")
+        elif (
+            self.last_odom_pos is not None
+            and math.hypot(x - self.last_odom_pos[0], y - self.last_odom_pos[1])
+            > self.teleport_distance_m
+        ):
+            self.odom_history.clear()
+            self._reset("vehicle_teleport_or_map_change")
 
-        # Convert ROS timestamp into seconds.
-        stamp = msg.header.stamp
-        timestamp = stamp.sec + stamp.nanosec * 1e-9
+        pose_conf = compute_pose_confidence(msg.pose.covariance)
+        self.last_odom_stamp_ns = stamp
+        self.last_odom_pos = (x, y)
+        self.odom_history.append((stamp, x, y, yaw, pose_conf))
 
-        # Save this odometry measurement.
-        self.odom_history.append({
-            "timestamp": timestamp,
-            "x": self.car_x,
-            "y": self.car_y,
-            "yaw": self.car_yaw
-        })
-
-    def get_closest_odom(self, perception_timestamp):
-
+    def _lookup_odom(self, target_stamp_ns: int):
+        """Interpolate odometry pose at target_stamp_ns, or use nearest within limit."""
         if not self.odom_history:
             return None
 
-        closest_odom = min(
-            self.odom_history,
-            key=lambda odom: abs(
-                odom["timestamp"] - perception_timestamp
-            )
-        )
+        history = list(self.odom_history)
+        before = None
+        after = None
+        for sample in history:
+            if sample[0] <= target_stamp_ns:
+                before = sample
+            else:
+                after = sample
+                break
 
-        time_difference = abs(
-            closest_odom["timestamp"] - perception_timestamp
-        )
+        if (
+            before is not None
+            and after is not None
+            and (after[0] - before[0]) > 0
+            and (target_stamp_ns - before[0]) <= self.max_pose_diff_ns
+            and (after[0] - target_stamp_ns) <= self.max_pose_diff_ns
+        ):
+            alpha = (target_stamp_ns - before[0]) / (after[0] - before[0])
+            x = before[1] + alpha * (after[1] - before[1])
+            y = before[2] + alpha * (after[2] - before[2])
+            dyaw = wrap_angle(after[3] - before[3])
+            yaw = wrap_angle(before[3] + alpha * dyaw)
+            conf = min(before[4], after[4])
+            return x, y, yaw, conf
 
-        if time_difference > self.max_pose_time_difference:
+        closest = min(history, key=lambda item: abs(item[0] - target_stamp_ns))
+        if abs(closest[0] - target_stamp_ns) > self.max_pose_diff_ns:
             return None
+        return closest[1], closest[2], closest[3], closest[4]
 
-        return closest_odom
+    # =============================================================
+    # PERCEPTION
+    # =============================================================
 
-    def receiveFromPerception(self, msg: MarkerArray):
+    def _on_cones(self, msg: LandmarkArray, source: str) -> None:
+        stamp = stamp_ns(msg.header.stamp)
+        frame = msg.header.frame_id.lstrip("/")
+        if not stamp or not frame:
+            self.snapshots.pop(source, None)
+            self.reason = "missing_cone_stamp_or_frame"
+            self.input_error = self.reason
+            return
 
-        visible_cones = []
+        last = self.last_cone_stamps.get(source, 0)
+        if last and stamp < last - 100_000_000:
+            self._reset("cone_timestamp_rewind")
+        elif last and stamp <= last:
+            return
+        self.last_cone_stamps[source] = stamp
 
-        for marker in msg.markers:
+        now = self.get_clock().now().nanoseconds
+        if now <= 0 or stamp > now + 200_000_000 or (now - stamp) > self.max_age_ns:
+            self.snapshots.pop(source, None)
+            self.reason = "stale_or_future_cones"
+            self.input_error = self.reason
+            return
 
-            # Cones are already relative to the car.
-            x_local = marker.pose.position.x
-            y_local = marker.pose.position.y
+        tf = None
+        if frame != "base_link":
+            try:
+                tf = self.tf_buffer.lookup_transform(
+                    "base_link",
+                    frame,
+                    Time.from_msg(msg.header.stamp),
+                    timeout=Duration(seconds=0.025),
+                )
+            except TransformException:
+                self.snapshots.pop(source, None)
+                self.reason = "missing_timestamped_transform"
+                self.input_error = self.reason
+                return
 
-            # Convert ROS coordinates into model coordinates.
-            # Model: X = right, Y = forward.
-            x_model = -y_local
-            y_model = x_local
-
-            dist = math.hypot(x_model, y_model)
-
-            # Read marker color.
-            r = marker.color.r
-            g = marker.color.g
-            b = marker.color.b
-
-            is_white = r > 0.95 and g > 0.95 and b > 0.95
-            is_blue = b > 0.80 and g < 0.45 and r < 0.45
-            is_yellow = r > 0.70 and g > 0.70 and b < 0.45
-
-            if is_white:
+        observations = []
+        for lm in msg.landmarks[:2048]:
+            if not all(
+                math.isfinite(float(v))
+                for v in (lm.position.x, lm.position.y, lm.position.z, lm.probability)
+            ):
                 continue
-
-            # Prepare features according to the loaded model.
-            if self.is_colorless:
-
-                visible_cones.append((
-                    dist,
-                    [x_model, y_model],
-                    marker.header.stamp
-                ))
-
-            else:
-
-                if is_blue:
-                    visible_cones.append((
-                        dist,
-                        [x_model, y_model, 1.0, 0.0],
-                        marker.header.stamp
-                    ))
-
-                elif is_yellow:
-                    visible_cones.append((
-                        dist,
-                        [x_model, y_model, 0.0, 1.0],
-                        marker.header.stamp
-                    ))
-
-        # Sort cones by distance from the car.
-        visible_cones.sort(key=lambda item: item[0])
-
-        # Keep the nearest 10 cones.
-        MAX_CONES = 10
-        nearest_cones = visible_cones[:MAX_CONES]
-
-        cones_features = [item[1] for item in nearest_cones]
-
-        if not cones_features:
-            self.get_logger().warn("No cones passed the filters.")
-            return
-
-        # Get timestamps of selected cones.
-        cone_timestamps = [
-            item[2].sec + item[2].nanosec * 1e-9
-            for item in nearest_cones
-        ]
-
-        # Use median timestamp as representative perception time.
-        frame_timestamp = float(np.median(cone_timestamps))
-
-        # Find corresponding odometry measurement.
-        matched_odom = self.get_closest_odom(frame_timestamp)
-
-        if matched_odom is None:
-            self.get_logger().warn(
-                "No sufficiently close odometry measurement. Skipping frame."
-            )
-            return
-
-        # Convert cone features into NumPy array.
-        cones_array = np.array(cones_features, dtype=np.float32)
-
-        feature_dim = 2 if self.is_colorless else 4
-
-        # Pad missing cones with zeros.
-        if len(cones_array) < MAX_CONES:
-
-            pad = np.zeros(
-                (MAX_CONES - len(cones_array), feature_dim),
-                dtype=np.float32
-            )
-
-            cones_array = np.concatenate(
-                [cones_array, pad],
-                axis=0
-            )
-
-        # Convert to tensor and move to available device.
-        device = torch.device(
-            'cuda' if torch.cuda.is_available() else 'cpu'
-        )
-
-        self.conesList = torch.tensor(
-            cones_array,
-            dtype=torch.float32
-        ).to(device)
-
-        # Run prediction and path processing.
-        self.send_to_control(matched_odom)
-
-
-    def send_to_control(self, matched_odom):
-        # Run the LSTM model.
-        raw_prediction = self.model.predict(self.conesList)[0]
-
-        # Keep only the first 8 points.
-        self.path = (
-            raw_prediction.detach().cpu().numpy()[:self.trimmed_value]
-        )
-
-        if self.path is None or len(self.path) == 0:
-            self.get_logger().warn("Empty path prediction.")
-            return
-
-        # Use odometry matched to this perception frame.
-        car_x = matched_odom["x"]
-        car_y = matched_odom["y"]
-        car_yaw = matched_odom["yaw"]
-
-        cos_yaw = math.cos(car_yaw)
-        sin_yaw = math.sin(car_yaw)
-
-        # Store the new prediction in global coordinates.
-        new_global_points = []
-
-        for dataPoint in self.path:
-
-            # Model coordinates: X = right, Y = forward.
-            # ROS local coordinates: X = forward, Y = left.
-            x_local = float(dataPoint[1])
-            y_local = -float(dataPoint[0])
-
-            # Transform local coordinates into global coordinates.
-            x_global = car_x + (
-                x_local * cos_yaw - y_local * sin_yaw
-            )
-
-            y_global = car_y + (
-                x_local * sin_yaw + y_local * cos_yaw
-            )
-
-            new_global_points.append([x_global, y_global])
-
-        # Update the continuous global path buffer.
-        self.update_global_path(new_global_points)
-
-        # Publish frozen path + active path.
-        self.publish_global_path()
-
-        # Update local visualization.
-        self.update_plot()
-
-    def find_ordered_matches(self, old_path, new_path):
-        """
-        Find one-to-one matches between two ordered waypoint sequences.
-
-        A match is allowed only when the Euclidean distance is within
-        waypoint_match_distance.
-
-        The algorithm:
-        1. Maximizes the number of valid matches.
-        2. Minimizes total matching distance when match counts are equal.
-        3. Preserves waypoint order.
-        """
-
-        old_count = len(old_path)
-        new_count = len(new_path)
-
-        # Each cell stores:
-        # (number_of_matches, total_matching_distance)
-        dp = [
-            [(0, 0.0) for _ in range(new_count + 1)]
-            for _ in range(old_count + 1)
-        ]
-
-        decisions = [
-            [None for _ in range(new_count + 1)]
-            for _ in range(old_count + 1)
-        ]
-
-        for i in range(1, old_count + 1):
-
-            for j in range(1, new_count + 1):
-
-                # Option 1: skip old point.
-                best_score = dp[i - 1][j]
-                best_action = "skip_old"
-
-                # Option 2: skip new point.
-                skip_new_score = dp[i][j - 1]
-
-                if (
-                    skip_new_score[0] > best_score[0]
-                    or (
-                        skip_new_score[0] == best_score[0]
-                        and skip_new_score[1] < best_score[1]
-                    )
-                ):
-                    best_score = skip_new_score
-                    best_action = "skip_new"
-
-                # Option 3: match points if close enough.
-                distance = math.hypot(
-                    old_path[i - 1][0] - new_path[j - 1][0],
-                    old_path[i - 1][1] - new_path[j - 1][1]
+            try:
+                x, y = (
+                    transform_point(lm.position, tf)
+                    if tf is not None
+                    else (float(lm.position.x), float(lm.position.y))
                 )
-
-                if distance <= self.waypoint_match_distance:
-
-                    previous_score = dp[i - 1][j - 1]
-
-                    match_score = (
-                        previous_score[0] + 1,
-                        previous_score[1] + distance
-                    )
-
-                    if (
-                        match_score[0] > best_score[0]
-                        or (
-                            match_score[0] == best_score[0]
-                            and match_score[1] < best_score[1]
-                        )
-                    ):
-                        best_score = match_score
-                        best_action = "match"
-
-                dp[i][j] = best_score
-                decisions[i][j] = best_action
-
-        # Reconstruct the matched index pairs.
-        matches = []
-
-        i = old_count
-        j = new_count
-
-        while i > 0 and j > 0:
-
-            action = decisions[i][j]
-
-            if action == "match":
-
-                matches.append((i - 1, j - 1))
-                i -= 1
-                j -= 1
-
-            elif action == "skip_old":
-
-                i -= 1
-
-            elif action == "skip_new":
-
-                j -= 1
-
-            else:
-                break
-
-        matches.reverse()
-
-        return matches
-
-    def update_global_path(self, new_global_points):
-
-        """
-        Update the existing active global path using a new prediction.
-
-        Matching points are averaged.
-        Unmatched old points are preserved.
-        New points beyond the matched section extend the path.
-        Points behind the car are frozen afterward.
-        """
-
-        # First prediction: initialize the active path.
-        if not self.active_path:
-
-            self.active_path = [
-                point.copy() for point in new_global_points
-            ]
-
-            self.get_logger().info(
-                f"Initialized active path with "
-                f"{len(self.active_path)} points."
-            )
-
-            self.freeze_points_behind_car()
-            return
-
-        # Find matching points between the existing path
-        # and the new global prediction.
-        matches = self.find_ordered_matches(
-            self.active_path,
-            new_global_points
-        )
-
-        # Without a reliable match, do not append a potentially
-        # disconnected prediction to the existing path.
-        if not matches:
-
-            self.get_logger().warn(
-                "No matching waypoints found. "
-                "Keeping the previous active path."
-            )
-
-            self.freeze_points_behind_car()
-            return
-
-        # Map old indices to their corresponding new indices.
-        match_map = {
-            old_index: new_index
-            for old_index, new_index in matches
-        }
-
-        matched_new_indices = {
-            new_index
-            for old_index, new_index in matches
-        }
-
-        updated_path = []
-
-        last_new_index = -1
-
-        # Walk through the existing path in order.
-        for old_index, old_point in enumerate(self.active_path):
-
-            if old_index in match_map:
-
-                new_index = match_map[old_index]
-
-                # Add unmatched new points before this match.
-                # This keeps the new prediction's order.
-                for index in range(last_new_index + 1, new_index):
-
-                    if index not in matched_new_indices:
-                        updated_path.append(
-                            new_global_points[index].copy()
-                        )
-
-                new_point = new_global_points[new_index]
-
-                # Weighted averaging:
-                # 70% old point + 30% new point.
-                averaged_x = (
-                    (1 - self.alpha) * old_point[0]
-                    + self.alpha * new_point[0]
-                )
-
-                averaged_y = (
-                    (1 - self.alpha) * old_point[1]
-                    + self.alpha * new_point[1]
-                )
-
-                updated_path.append([
-                    averaged_x,
-                    averaged_y
-                ])
-
-                last_new_index = new_index
-
-            else:
-
-                # Preserve old unmatched points.
-                updated_path.append(old_point.copy())
-
-        # Add new points beyond the last matched point.
-        # These extend the end of the global path.
-        for index in range(last_new_index + 1, len(new_global_points)):
-
-            if index not in matched_new_indices:
-                updated_path.append(
-                    new_global_points[index].copy()
-                )
-
-        # Replace the old active path with the updated one.
-        self.active_path = updated_path
-
-        # Freeze points that have fallen behind the car.
-        self.freeze_points_behind_car()
-
-        self.get_logger().info(
-            f"Matched points: {len(matches)} | "
-            f"Frozen points: {len(self.frozen_path)} | "
-            f"Active points: {len(self.active_path)}"
-        )
-    def freeze_points_behind_car(self):
-
-        """
-        Freeze consecutive points at the beginning of the active path
-        when they are behind the car's current position and heading.
-
-        The forward direction of the car is:
-        (cos(yaw), sin(yaw)).
-        """
-
-        while self.active_path:
-
-            point = self.active_path[0]
-
-            # Vector from car to waypoint.
-            dx = point[0] - self.car_x
-            dy = point[1] - self.car_y
-
-            # Project this vector onto the car's forward direction.
-            forward_distance = (
-                dx * math.cos(self.car_yaw)
-                + dy * math.sin(self.car_yaw)
-            )
-
-            # Negative projection means the point is behind the car.
-            if forward_distance < 0.0:
-
-                self.frozen_path.append(
-                    self.active_path.pop(0)
-                )
-
-            else:
-                # Stop at the first point that is not behind.
-                # The path order must be preserved.
-                break
-
-
-    def publish_global_path(self):
-
-        # Complete path = frozen section + active section.
-        complete_path = self.frozen_path + self.active_path
-
-        if not complete_path:
-            return
-
-        path_msg = Path()
-
-        path_msg.header.stamp = self.get_clock().now().to_msg()
-        path_msg.header.frame_id = "map"
-
-        for point in complete_path:
-
-            pose = Pose()
-
-            pose.position.x = float(point[0])
-            pose.position.y = float(point[1])
-            pose.position.z = 0.0
-
-            # Set a valid identity orientation.
-            pose.orientation.w = 1.0
-
-            pose_stamped = PoseStamped()
-            pose_stamped.header = path_msg.header
-            pose_stamped.pose = pose
-
-            path_msg.poses.append(pose_stamped)
-
-        self.publisher.publish(path_msg)
-
-        self.get_logger().info(
-            f"Published global path with {len(path_msg.poses)} points."
-        )
-
-    def update_plot(self):
-
-        self.ax.clear()
-
-        self.ax.set_title("Path Planning Live Tracking")
-        self.ax.set_xlabel("X (Model: Right)")
-        self.ax.set_ylabel("Y (Model: Forward)")
-        self.ax.grid(True)
-
-        # Convert cone tensor back to CPU NumPy for plotting.
-        cones = self.conesList.detach().cpu().numpy()
-
-        if self.is_colorless:
-
-            if len(cones) > 0:
-                self.ax.plot(
-                    cones[:, 0],
-                    cones[:, 1],
-                    'ko',
-                    markersize=6,
-                    label='Cones'
-                )
-
+            except ValueError:
+                self.snapshots.pop(source, None)
+                self.reason = "invalid_timestamped_transform"
+                self.input_error = self.reason
+                return
+            observations.append((x, y, int(lm.type), float(lm.probability)))
+
+        self.snapshots[source] = (stamp, msg.header.stamp, tuple(observations))
+        self.input_error = None
+
+    # =============================================================
+    # MAIN PLANNING LOOP
+    # =============================================================
+
+    def _recent(self, now_ns: int, stamp: int) -> bool:
+        return stamp > 0 and -200_000_000 <= (now_ns - stamp) <= self.max_age_ns
+
+    def _tick(self) -> None:
+        now = self.get_clock().now().nanoseconds
+        if self.last_clock_ns and now < self.last_clock_ns - 100_000_000:
+            self._reset("simulation_clock_rewind")
+        self.last_clock_ns = now
+
+        result = None
+        chosen_source = None
+        raw_map_points = ()
+
+        if now <= 0:
+            self.reason = "waiting_for_sim_clock"
+        elif self.model is None:
+            self.reason = "model_unavailable"
         else:
+            sources = ("map", "perception") if self.source == "auto" else (self.source,)
+            candidate_snap = None
+            for src in sources:
+                snap = self.snapshots.get(src)
+                if snap is not None and self._recent(now, snap[0]):
+                    candidate_snap = (src, snap)
+                    break
 
-            blue_cones = cones[cones[:, 2] == 1][:, :2]
-            yellow_cones = cones[cones[:, 3] == 1][:, :2]
+            if candidate_snap is None:
+                self.reason = self.input_error or "waiting_for_fresh_cones"
+            else:
+                chosen_source, (obs_stamp_ns, obs_stamp_msg, observations) = candidate_snap
+                if obs_stamp_ns > self.last_processed_cone_stamp_ns:
+                    self.last_processed_cone_stamp_ns = obs_stamp_ns
+                    odom = self._lookup_odom(obs_stamp_ns)
+                    if odom is None:
+                        self.reason = "missing_synchronized_odometry"
+                    else:
+                        car_x, car_y, car_yaw, pose_conf = odom
+                        rows, observed, prep_reason = prepare_cones(
+                            observations, self.limits, colorless=self.is_colorless
+                        )
+                        if rows is None:
+                            self.reason = prep_reason
+                            if self.path_manager.last_published_path:
+                                result = self.path_manager.update(
+                                    (), car_x, car_y, car_yaw, obs_stamp_ns,
+                                    pose_confidence=pose_conf,
+                                )
+                        else:
+                            if (
+                                self.stateful_lstm
+                                and self.last_inference_stamp_ns > 0
+                                and (obs_stamp_ns - self.last_inference_stamp_ns)
+                                > self.state_reset_gap_ns
+                            ):
+                                self.model.empty_state()
 
-            if len(blue_cones) > 0:
-                self.ax.plot(
-                    blue_cones[:, 0],
-                    blue_cones[:, 1],
-                    'bo',
-                    markersize=6,
-                    label='Blue Cones'
+                            cones_tensor = torch.tensor(
+                                rows, dtype=torch.float32, device=self.device
+                            )
+                            t0 = time.monotonic()
+                            with torch.no_grad():
+                                pred = self.model.predict(
+                                    cones_tensor, persist_state=self.stateful_lstm
+                                )
+                            infer_ms = (time.monotonic() - t0) * 1000.0
+                            self.last_inference_stamp_ns = obs_stamp_ns
+                            self.last_inference_ms = infer_ms
+                            self.latency_pub.publish(Float32(data=float(infer_ms)))
+
+                            raw_np = pred.detach().cpu().numpy()
+                            raw_local = raw_prediction_points(raw_np)
+                            if self.raw_path_pub is not None and raw_local:
+                                self.raw_path_pub.publish(
+                                    self._build_path_msg(raw_local, "base_link", obs_stamp_msg)
+                                )
+
+                            if self.use_corridor_gate:
+                                valid_local, gate_reason, _ = check_prediction(
+                                    raw_np, observed, self.limits
+                                )
+                            else:
+                                valid_local = tuple(
+                                    pt for pt in raw_local if pt[0] >= 0.0
+                                )
+                                gate_reason = "ok" if len(valid_local) >= 2 else "invalid_raw_path"
+
+                            if gate_reason != "ok":
+                                self.reason = gate_reason
+                                result = self.path_manager.update(
+                                    (), car_x, car_y, car_yaw, obs_stamp_ns,
+                                    pose_confidence=pose_conf,
+                                )
+                            else:
+                                cos_y = math.cos(car_yaw)
+                                sin_y = math.sin(car_yaw)
+                                new_map = tuple(
+                                    (
+                                        car_x + lx * cos_y - ly * sin_y,
+                                        car_y + lx * sin_y + ly * cos_y,
+                                    )
+                                    for lx, ly in valid_local
+                                )
+                                raw_map_points = new_map
+                                result = self.path_manager.update(
+                                    new_map,
+                                    car_x,
+                                    car_y,
+                                    car_yaw,
+                                    obs_stamp_ns,
+                                    pose_confidence=pose_conf,
+                                    lstm_confidence=1.0,
+                                )
+                                self.reason = result.reason
+
+                            if result is not None:
+                                if result.valid and result.points:
+                                    self._publish_valid_outputs(
+                                        result.points,
+                                        raw_map_points,
+                                        obs_stamp_msg,
+                                        car_x,
+                                        car_y,
+                                        car_yaw,
+                                    )
+                                else:
+                                    self._clear_paths()
+
+                                if self.enable_plot:
+                                    self._update_plot(rows, raw_np)
+
+        status_payload = {
+            "state": (
+                "active"
+                if (result is not None and result.valid and result.fallback_level == 0)
+                else "fallback"
+                if (result is not None and result.valid and result.fallback_level > 0)
+                else "ready"
+                if self.had_global_path
+                else "unavailable"
+            ),
+            "reason": self.reason,
+            "source": chosen_source,
+            "path_frame": "map",
+            "valid": bool(self.had_global_path),
+            "frozen_points": len(self.path_manager.frozen_path),
+            "active_points": len(self.path_manager.active_path),
+            "total_points": len(self.path_manager.last_published_path),
+            "fallback_level": result.fallback_level if result is not None else None,
+            "effective_alpha": round(result.effective_alpha, 4) if result is not None else None,
+            "pose_confidence": round(result.pose_confidence, 4) if result is not None else None,
+            "matched_count": result.matched_count if result is not None else 0,
+            "dropped_in_gate": result.dropped_in_gate if result is not None else 0,
+            "extended_count": result.extended_count if result is not None else 0,
+            "loop_closed": self.path_manager.loop_closed,
+            "consecutive_failures": self.path_manager.consecutive_failures,
+            "inference_ms": (
+                round(self.last_inference_ms, 3)
+                if self.last_inference_ms is not None
+                else None
+            ),
+            "stateful_lstm": self.stateful_lstm,
+            "model_error": self.model_error,
+        }
+        self.status_pub.publish(String(data=json.dumps(status_payload, sort_keys=True)))
+
+    # =============================================================
+    # PUBLISHERS & VISUALIZATION
+    # =============================================================
+
+    def _build_path_msg(self, points, frame_id: str, stamp_msg) -> Path:
+        path_msg = Path()
+        path_msg.header.stamp = stamp_msg
+        path_msg.header.frame_id = frame_id
+        n = len(points)
+        for idx, (x, y) in enumerate(points):
+            ps = PoseStamped()
+            ps.header = path_msg.header
+            ps.pose.position.x = float(x)
+            ps.pose.position.y = float(y)
+            ps.pose.position.z = 0.0
+            if n >= 2:
+                if idx < n - 1:
+                    dx = points[idx + 1][0] - x
+                    dy = points[idx + 1][1] - y
+                else:
+                    dx = x - points[idx - 1][0]
+                    dy = y - points[idx - 1][1]
+                yaw = math.atan2(dy, dx)
+                ps.pose.orientation.z = math.sin(0.5 * yaw)
+                ps.pose.orientation.w = math.cos(0.5 * yaw)
+            else:
+                ps.pose.orientation.w = 1.0
+            path_msg.poses.append(ps)
+        return path_msg
+
+    def _publish_valid_outputs(
+        self,
+        global_points,
+        raw_map_points,
+        stamp_msg,
+        car_x: float,
+        car_y: float,
+        car_yaw: float,
+    ) -> None:
+        if self.global_path_pub is not None:
+            self.global_path_pub.publish(self._build_path_msg(global_points, "map", stamp_msg))
+            self.had_global_path = True
+
+        if self.local_path_pub is not None and self.path_manager.active_path:
+            cos_y = math.cos(car_yaw)
+            sin_y = math.sin(car_yaw)
+            local_pts = [
+                (
+                    (px - car_x) * cos_y + (py - car_y) * sin_y,
+                    -(px - car_x) * sin_y + (py - car_y) * cos_y,
                 )
+                for px, py in self.path_manager.active_path
+            ]
+            self.local_path_pub.publish(self._build_path_msg(local_pts, "base_link", stamp_msg))
+            self.had_local_path = True
 
-            if len(yellow_cones) > 0:
-                self.ax.plot(
-                    yellow_cones[:, 0],
-                    yellow_cones[:, 1],
-                    'yo',
-                    markersize=6,
-                    label='Yellow Cones'
-                )
+        if self.marker_pub is not None:
+            self._publish_markers(stamp_msg, raw_map_points)
 
-        # Plot the latest LSTM prediction in local model coordinates.
-        if self.path is not None and len(self.path) > 0:
+    def _clear_paths(self) -> None:
+        now_msg = self.get_clock().now().to_msg()
+        if self.had_global_path and self.global_path_pub is not None:
+            empty = Path()
+            empty.header.stamp = now_msg
+            empty.header.frame_id = "map"
+            self.global_path_pub.publish(empty)
+            self.had_global_path = False
+        if self.had_local_path and self.local_path_pub is not None:
+            empty_local = Path()
+            empty_local.header.stamp = now_msg
+            empty_local.header.frame_id = "base_link"
+            self.local_path_pub.publish(empty_local)
+            self.had_local_path = False
 
-            self.ax.plot(
-                self.path[:, 0],
-                self.path[:, 1],
-                'r-',
-                linewidth=2,
-                label='Current LSTM Prediction'
-            )
+    def _publish_markers(self, stamp_msg, raw_map_points) -> None:
+        markers = MarkerArray()
+        specs = (
+            ("frozen_path", 0, self.path_manager.frozen_path, (0.35, 0.55, 0.95), 0.14),
+            ("active_path", 1, self.path_manager.active_path, (0.10, 0.95, 0.35), 0.16),
+            ("raw_lstm_map", 2, raw_map_points, (1.00, 0.55, 0.10), 0.10),
+        )
+        for ns, mid, pts, (r, g, b), width in specs:
+            marker = Marker()
+            marker.header.frame_id = "map"
+            marker.header.stamp = stamp_msg
+            marker.ns = ns
+            marker.id = mid
+            if len(pts) >= 2:
+                marker.type = Marker.LINE_STRIP
+                marker.action = Marker.ADD
+                marker.pose.orientation.w = 1.0
+                marker.scale.x = width
+                marker.color.r, marker.color.g, marker.color.b, marker.color.a = r, g, b, 0.95
+                marker.points = [Point(x=float(px), y=float(py), z=0.05) for px, py in pts]
+            else:
+                marker.action = Marker.DELETE
+            markers.markers.append(marker)
+        self.marker_pub.publish(markers)
 
-            self.ax.scatter(
-                self.path[:, 0],
-                self.path[:, 1],
-                c='red',
-                s=10
-            )
-
-        self.ax.legend(loc='upper right')
-
-        self.fig.canvas.draw()
-        self.fig.canvas.flush_events()
-
-        plt.pause(0.001)
+    def _update_plot(self, rows, raw_np) -> None:
+        if self._ax is None:
+            return
+        cones = np.asarray(rows, dtype=np.float32)
+        self._ax.clear()
+        self._ax.set_title("Deep Learning Planner - Local Prediction")
+        self._ax.set_xlabel("X (Model: Right)")
+        self._ax.set_ylabel("Y (Model: Forward)")
+        self._ax.grid(True)
+        if self.is_colorless:
+            nz = cones[(cones[:, 0] != 0) | (cones[:, 1] != 0)]
+            if len(nz) > 0:
+                self._ax.plot(nz[:, 0], nz[:, 1], "ko", markersize=6, label="Cones")
+        else:
+            blue = cones[cones[:, 2] == 1][:, :2]
+            yellow = cones[cones[:, 3] == 1][:, :2]
+            if len(blue) > 0:
+                self._ax.plot(blue[:, 0], blue[:, 1], "bo", markersize=6, label="Blue Cones")
+            if len(yellow) > 0:
+                self._ax.plot(yellow[:, 0], yellow[:, 1], "yo", markersize=6, label="Yellow Cones")
+        if len(raw_np) > 0:
+            self._ax.plot(raw_np[:, 0], raw_np[:, 1], "r-", linewidth=2, label="LSTM")
+        self._ax.legend(loc="upper right")
+        self._fig.canvas.draw()
+        self._fig.canvas.flush_events()
+        self._plt.pause(0.001)
 
 
 def main(args=None):
-
     rclpy.init(args=args)
-
-    model_file = os.path.join(
-        get_package_share_directory('planning_deep_learning'),
-        'Completed_Models',
-        'colorless_0-14_0.3m_POV.pt'
-    )
-
-    node = GlobalPlanningDlNode(model_file)
-
+    node = None
     try:
+        node = GlobalPlanningDlNode()
         rclpy.spin(node)
-
-    except KeyboardInterrupt:
-        node.get_logger().info("Node stopped by user.")
-
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
     finally:
-        node.destroy_node()
-        rclpy.shutdown()
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

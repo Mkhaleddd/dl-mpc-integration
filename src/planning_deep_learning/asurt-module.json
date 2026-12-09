@@ -1,0 +1,18 @@
+{
+  "topic": "/planning/path",
+  "input_topics": {
+    "/perception_landmarks": "asurt_msgs/msg/LandmarkArray",
+    "/map/global_cones": "asurt_msgs/msg/LandmarkArray",
+    "/odom": "nav_msgs/msg/Odometry"
+  },
+  "input_modes": {
+    "input_source": {
+      "label": "Cone source",
+      "choices": {
+        "perception": "Perception landmarks (/perception_landmarks)",
+        "map": "Global cones (/map/global_cones)",
+        "auto": "Automatic"
+      }
+    }
+  }
+}

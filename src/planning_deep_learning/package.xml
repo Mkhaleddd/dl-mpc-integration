@@ -3,14 +3,18 @@
 <package format="3">
   <name>planning_deep_learning</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description>Global persistent deep-learning path planner for CARLA and MPCC.</description>
   <maintainer email="jumana.yasser777@gmail.com">ubuntu</maintainer>
   <license>TODO: License declaration</license>
 
   <depend>rclpy</depend>
   <depend>asurt_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>tf2_ros</depend>
   <depend>tf_helper</depend>
-
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
