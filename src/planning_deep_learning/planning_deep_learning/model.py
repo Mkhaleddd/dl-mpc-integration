@@ -1,6 +1,15 @@
 """Seq2Seq LSTM trajectory model with optional stateful hidden-state persistence."""
 
-import torch
+import os
+import sys
+
+try:
+    import torch
+except ImportError:
+    _user_site = os.path.expanduser("~/.local/lib/python3.10/site-packages")
+    if os.path.isdir(_user_site) and _user_site not in sys.path:
+        sys.path.append(_user_site)
+    import torch
 import torch.nn as nn
 
 seed = 42
@@ -84,6 +93,8 @@ class Seq2Seq(nn.Module):
 def createModel(path: str, device=None) -> Seq2Seq:
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(device)
 
     input_dim = 2 if "colorless" in path.lower() else 4
     net = Seq2Seq(input_dim=input_dim)
@@ -103,7 +114,27 @@ def createModel(path: str, device=None) -> Seq2Seq:
         for k, v in state_dict.items()
     }
     net.load_state_dict(clean_state, strict=True)
-    net.to(device)
     net.eval()
     net.empty_state()
+
+    if device.type == "cuda":
+        try:
+            net.to(device)
+            dummy = torch.zeros(1, 10, input_dim, dtype=torch.float32, device=device)
+            with torch.no_grad():
+                net.predict(dummy)
+            net.empty_state()
+        except RuntimeError:
+            torch.backends.cudnn.enabled = False
+            try:
+                net.to(device)
+                dummy = torch.zeros(1, 10, input_dim, dtype=torch.float32, device=device)
+                with torch.no_grad():
+                    net.predict(dummy)
+                net.empty_state()
+            except RuntimeError:
+                net.to(torch.device("cpu"))
+                net.empty_state()
+    else:
+        net.to(device)
     return net

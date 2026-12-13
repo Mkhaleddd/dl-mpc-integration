@@ -2,14 +2,12 @@ import math
 import os
 import sys
 
-import numpy as np
-import torch
-
 PKG_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PKG_ROOT not in sys.path:
     sys.path.insert(0, PKG_ROOT)
 
 from planning_deep_learning import model
+import torch
 from planning_deep_learning.core import BLUE, YELLOW, Limits, check_prediction, prepare_cones
 from planning_deep_learning.path_manager import (
     PathManagerConfig,

@@ -6,15 +6,60 @@ from dataclasses import fields
 import json
 import math
 import os
+import sys
 import time
+
+
+def _ensure_torch_runtime_env() -> None:
+    """Ensure PyTorch's bundled CUDA/cuDNN libs precede ASURT inference-cuda."""
+    candidate_sites = [
+        os.path.expanduser("~/.local/lib/python3.10/site-packages"),
+        f"/home/{os.environ.get('USER', 'maria')}/.local/lib/python3.10/site-packages",
+    ]
+    torch_site = next(
+        (p for p in candidate_sites if os.path.isdir(os.path.join(p, "torch"))),
+        None,
+    )
+    if torch_site and torch_site not in sys.path:
+        sys.path.append(torch_site)
+
+    if os.environ.get("_ASURT_DL_TORCH_ENV") == "1" or not torch_site:
+        return
+
+    lib_dirs = []
+    nvidia_root = os.path.join(torch_site, "nvidia")
+    if os.path.isdir(nvidia_root):
+        for pkg in sorted(os.listdir(nvidia_root)):
+            lib_dir = os.path.join(nvidia_root, pkg, "lib")
+            if os.path.isdir(lib_dir):
+                lib_dirs.append(lib_dir)
+    torch_lib = os.path.join(torch_site, "torch", "lib")
+    if os.path.isdir(torch_lib):
+        lib_dirs.append(torch_lib)
+
+    cur_ld = os.environ.get("LD_LIBRARY_PATH", "")
+    cur_parts = [p for p in cur_ld.split(":") if p]
+    filtered_parts = [p for p in cur_parts if "inference-cuda" not in p]
+    new_parts = lib_dirs + [p for p in filtered_parts if p not in lib_dirs]
+    new_ld = ":".join(new_parts)
+
+    if lib_dirs and new_ld != cur_ld:
+        os.environ["LD_LIBRARY_PATH"] = new_ld
+        os.environ["_ASURT_DL_TORCH_ENV"] = "1"
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
+_ensure_torch_runtime_env()
 
 import numpy as np
 import rclpy
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
+from rosgraph_msgs.msg import Clock
 import torch
 
 from ament_index_python.packages import get_package_share_directory
@@ -245,6 +290,33 @@ class GlobalPlanningDlNode(Node):
             self.status.ready()
 
         self.create_timer(max(0.05, float(p("planning_period_s"))), self._tick)
+
+        # When launched directly as a node (e.g., via System Manager without a
+        # launch file or -p use_sim_time:=true), auto-enable use_sim_time once
+        # CARLA's /clock topic is detected, unless explicitly overridden on CLI.
+        self._clock_sub = None
+        explicit_sim_time = any("use_sim_time" in arg for arg in sys.argv[1:])
+        if not explicit_sim_time and not self.get_parameter("use_sim_time").value:
+            if self.count_publishers("/clock") > 0:
+                self._enable_sim_time()
+            else:
+                self._clock_sub = self.create_subscription(
+                    Clock,
+                    "/clock",
+                    self._on_clock_detect,
+                    qos_profile_sensor_data,
+                )
+
+    def _enable_sim_time(self) -> None:
+        if not self.get_parameter("use_sim_time").value:
+            self.set_parameters([Parameter("use_sim_time", Parameter.Type.BOOL, True)])
+            self.get_logger().info("Detected /clock; enabled use_sim_time:=true automatically.")
+        if self._clock_sub is not None:
+            self.destroy_subscription(self._clock_sub)
+            self._clock_sub = None
+
+    def _on_clock_detect(self, _msg: Clock) -> None:
+        self._enable_sim_time()
 
     # =============================================================
     # RESET & ODOMETRY
