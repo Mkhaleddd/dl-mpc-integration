@@ -6,6 +6,67 @@ from collections import deque
 import math
 import os
 
+def _ensure_torch_runtime_env() -> None:
+    """Prioritize PyTorch's bundled CUDA/cuDNN libraries."""
+
+    candidate_sites = [
+        os.path.expanduser("~/.local/lib/python3.10/site-packages"),
+        "/usr/local/lib/python3.10/dist-packages",
+        "/usr/local/lib/python3.10/site-packages",
+        "/usr/lib/python3/dist-packages",
+    ]
+
+    torch_site = next(
+        (
+            p for p in candidate_sites
+            if os.path.isdir(os.path.join(p, "torch"))
+        ),
+        None,
+    )
+
+    if not torch_site:
+        return
+
+    if os.environ.get("_ASURT_DL_TORCH_ENV") == "1":
+        return
+
+    lib_dirs = []
+
+    # PyTorch's bundled NVIDIA CUDA libraries
+    nvidia_root = os.path.join(torch_site, "nvidia")
+
+    if os.path.isdir(nvidia_root):
+        for pkg in sorted(os.listdir(nvidia_root)):
+            lib_dir = os.path.join(nvidia_root, pkg, "lib")
+            if os.path.isdir(lib_dir):
+                lib_dirs.append(lib_dir)
+
+    # PyTorch's own shared libraries
+    torch_lib = os.path.join(torch_site, "torch", "lib")
+
+    if os.path.isdir(torch_lib):
+        lib_dirs.append(torch_lib)
+
+    if not lib_dirs:
+        return
+
+    cur_ld = os.environ.get("LD_LIBRARY_PATH", "")
+    cur_parts = [p for p in cur_ld.split(":") if p]
+
+    # Put PyTorch libraries first without deleting ASURT paths.
+    new_parts = lib_dirs + [
+        p for p in cur_parts if p not in lib_dirs
+    ]
+
+    new_ld = ":".join(new_parts)
+
+    if new_ld != cur_ld:
+        os.environ["LD_LIBRARY_PATH"] = new_ld
+        os.environ["_ASURT_DL_TORCH_ENV"] = "1"
+
+        # Restart so the dynamic loader sees the updated environment.
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+_ensure_torch_runtime_env()
 import numpy as np
 import rclpy
 import torch
