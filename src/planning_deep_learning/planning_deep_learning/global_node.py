@@ -5,6 +5,7 @@
 from collections import deque
 import math
 import os
+import sys
 
 def _ensure_torch_runtime_env() -> None:
     """Prioritize PyTorch's bundled CUDA/cuDNN libraries."""
